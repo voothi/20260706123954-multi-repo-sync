@@ -10,6 +10,7 @@ from pathlib import Path
 # Coordinated Repositories Configuration
 REPOS = {
     "kardenwort-desk": r"U:\voothi\20260629183335-kardenwort-desk",
+    "kardenwort": r"U:\voothi\20261011131135-kardenwort",
     "autohotkey": r"U:\voothi\20240411110510-autohotkey",
     "kardenwort-core": r"U:\voothi\20241223170748-kardenwort",
     # "oxford-3000-5000": r"U:\voothi\20260715190122-oxford-3000-5000",
