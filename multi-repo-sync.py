@@ -75,6 +75,7 @@ REPO_TEST_COMMANDS = {
 }
 AUTO_SKIP_TESTS_IF_NO_DIR = True
 SYNC_REQUIRE_TESTS = True
+SYNC_SKIP_TEST_REPOS = []  # Default repositories to skip during tests when -s/--skip-test is passed without arguments (names, folders, or ZIDs; e.g. ["kardenwort-desk"] or ["20260629183335"])
 GIT_TIMEOUT = 60  # Default timeout in seconds for git subprocess operations
 
 def run_git(repo_path, args, timeout=GIT_TIMEOUT):
@@ -664,47 +665,174 @@ def print_test_summary(results):
     print(f"Total: {len(results)}, Passed: {passed_count}, Failed: {failed_count}, Skipped: {skipped_count}")
     print("=" * 60)
 
-def execute_test_suite(target_repos, stop_on_failure=False, command_override=None):
+ZID_PREFIX_RE = re.compile(r"^(\d{14})(?:[-_]|$)")
+
+def extract_repo_zid(repo_path):
+    """Extract the leading 14-digit ZID from a repository path's folder name, or None."""
+    match = ZID_PREFIX_RE.match(Path(repo_path).name)
+    return match.group(1) if match else None
+
+def _match_repo_by_path(token, known_repos):
+    """Return all REPOS keys whose folder basename or leading 14-digit ZID matches token."""
+    matches = []
+    for name, path in known_repos.items():
+        if Path(path).name == token or extract_repo_zid(path) == token:
+            matches.append(name)
+    return matches
+
+def resolve_repo_identifier(identifier, known_repos):
+    """Resolve a repo key, folder basename, or 14-digit ZID to its canonical REPOS key."""
+    if identifier is None or not str(identifier).strip():
+        raise ValueError("Empty repository identifier.")
+
+    token = str(identifier).strip()
+    if token in known_repos:
+        return token
+
+    matches = _match_repo_by_path(token, known_repos)
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        raise ValueError(f"Ambiguous repository identifier '{token}': matches {', '.join(matches)}")
+    raise ValueError(f"Repository '{token}' not found in configuration.")
+
+def _parse_repo_tokens(raw_items):
+    """Split raw space/comma-separated repository tokens into stripped non-empty names."""
+    if not raw_items:
+        return []
+    parts = []
+    for item in raw_items:
+        if item is None:
+            continue
+        parts.extend(part.strip() for part in str(item).split(","))
+    return [part for part in parts if part]
+
+def _resolve_skip_tokens(tokens, known_repos):
+    """Resolve each skip token to a canonical REPOS key; fail fast on unknown or ambiguous entries."""
+    resolved = []
+    unknown = []
+    for token in tokens:
+        if token in known_repos:
+            resolved.append(token)
+            continue
+        matches = _match_repo_by_path(token, known_repos)
+        if len(matches) == 1:
+            resolved.append(matches[0])
+        elif len(matches) > 1:
+            raise ValueError(f"Ambiguous repository in --skip-test '{token}': matches {', '.join(matches)}")
+        else:
+            unknown.append(token)
+
+    if unknown:
+        unique_unknown = list(dict.fromkeys(unknown))
+        raise ValueError(f"Unknown repository in --skip-test: {', '.join(unique_unknown)}")
+
+    return frozenset(resolved)
+
+def resolve_skip_test_repos(raw_skip_args, default_skip_repos, known_repos):
+    """Resolve and validate the set of repository names whose tests should be skipped."""
+    if raw_skip_args is None:
+        return frozenset(), None
+
+    if raw_skip_args:
+        tokens = _parse_repo_tokens(raw_skip_args)
+        reason = "via --skip-test"
+        empty_msg = "Empty repository name provided to --skip-test."
+    else:
+        tokens = _parse_repo_tokens(default_skip_repos)
+        reason = "via SYNC_SKIP_TEST_REPOS"
+        empty_msg = "No repositories specified for --skip-test and SYNC_SKIP_TEST_REPOS is empty."
+
+    if not tokens:
+        raise ValueError(empty_msg)
+
+    return _resolve_skip_tokens(tokens, known_repos), reason
+
+def _resolve_cli_skip_test_repos(args):
+    """Resolve skip-test repositories from CLI args and fail fast on invalid input."""
+    try:
+        return resolve_skip_test_repos(
+            getattr(args, "skip_test", None),
+            SYNC_SKIP_TEST_REPOS,
+            REPOS,
+        )
+    except ValueError as e:
+        print(f"sync: Error - {e}")
+        sys.exit(1)
+
+def _print_skipped_repos_notice(target_repos, skip_repos, skip_reason, label="tests"):
+    """Print which target repositories will be skipped during test execution."""
+    if not skip_repos:
+        return
+    ordered_skipped = [name for name in target_repos if name in skip_repos]
+    if ordered_skipped:
+        print(f"sync: Skipping {label} for: {', '.join(ordered_skipped)} ({skip_reason})")
+
+def execute_test_suite(
+    target_repos,
+    stop_on_failure=False,
+    command_override=None,
+    skip_repos=None,
+    skip_reason="via --skip-test",
+):
     results = []
     has_failure = False
+    skipped_set = frozenset(skip_repos) if skip_repos else frozenset()
     
     for name, path in target_repos.items():
+        if name in skipped_set:
+            results.append({"repo": name, "status": "SKIPPED", "detail": skip_reason})
+            continue
+
         status, detail = run_repo_tests(name, path, command_override=command_override)
         results.append({"repo": name, "status": status, "detail": detail})
-        if status == "FAILED":
-            has_failure = True
-            if stop_on_failure:
-                print("\nsync: Stop-on-failure requested. Halting further test execution.")
-                break
+        if status != "FAILED":
+            continue
+        has_failure = True
+        if stop_on_failure:
+            print("\nsync: Stop-on-failure requested. Halting further test execution.")
+            break
                 
     print_test_summary(results)
     return not has_failure
 
 def cmd_test(args):
+    skip_repos, skip_reason = _resolve_cli_skip_test_repos(args)
+
     if args.repo:
-        if args.repo not in REPOS:
-            print(f"sync: Error - Repository '{args.repo}' not found in configuration.")
+        try:
+            resolved_repo = resolve_repo_identifier(args.repo, REPOS)
+        except ValueError as e:
+            print(f"sync: Error - {e}")
             sys.exit(1)
-        target_repos = {args.repo: REPOS[args.repo]}
+        target_repos = {resolved_repo: REPOS[resolved_repo]}
     else:
         target_repos = REPOS
-        
+
+    _print_skipped_repos_notice(target_repos, skip_repos, skip_reason, label="tests")
     success = execute_test_suite(
         target_repos=target_repos,
         stop_on_failure=args.stop_on_failure,
-        command_override=args.cmd
+        command_override=args.cmd,
+        skip_repos=skip_repos,
+        skip_reason=skip_reason,
     )
     if not success:
         sys.exit(1)
 
 def cmd_sync(args):
+    skip_repos, skip_reason = _resolve_cli_skip_test_repos(args)
+
     # Pre-sync test suite verification
     if getattr(args, "test", False):
         print("sync: Running pre-sync test suite verification...")
+        _print_skipped_repos_notice(REPOS, skip_repos, skip_reason, label="pre-sync tests")
         success = execute_test_suite(
             target_repos=REPOS,
             stop_on_failure=True,
-            command_override=None
+            command_override=None,
+            skip_repos=skip_repos,
+            skip_reason=skip_reason,
         )
         if not success:
             print("\nsync: Error - Pre-sync test verification failed. Aborting sync.")
@@ -732,7 +860,8 @@ def cmd_sync(args):
     # If name wasn't provided, cmd_tag will generate a fresh ZID.
     cmd_tag(args)
 
-def main():
+def build_parser():
+    """Build and return the top-level CLI argument parser."""
     parser = argparse.ArgumentParser(
         description="Coordinated repository sync, tag, and checkout manager.",
         epilog="""
@@ -740,9 +869,11 @@ subcommand options:
   global
     -C, --cwd PATH            Change the working directory before running the utility. Overrides DEFAULT_CWD.
   test
-    -r, --repo REPO           Run tests for a single specified repository.
+    -r, --repo REPO           Run tests for a single specified repository (name, folder, or ZID).
     -x, --stop-on-failure     Stop execution immediately on first test failure.
     --cmd CMD                 Override the test command string to execute.
+  test / sync
+    -s, --skip-test [REPOS]   Skip tests for listed repositories (name, folder, or ZID; bare flag uses SYNC_SKIP_TEST_REPOS).
   tag / commit / sync
     -m, --message MSG         Template for tag/commit message. Use {zid} to dynamically inject the generated ZID.
     -l, --log-file PATHS...   One or more paths to history log files to record sync snapshots (defaults to DEFAULT_LOG_PATHS).
@@ -770,9 +901,18 @@ subcommand options:
     
     # test subcommand
     parser_test = subparsers.add_parser("test", help="Run test suite across repositories.")
-    parser_test.add_argument("-r", "--repo", help="Run tests for a single specified repository.")
+    parser_test.add_argument("-r", "--repo", help="Run tests for a single specified repository (name, folder, or ZID).")
     parser_test.add_argument("-x", "--stop-on-failure", action="store_true", help="Stop execution immediately on first test failure.")
     parser_test.add_argument("--cmd", help="Override test command string to execute.")
+    parser_test.add_argument(
+        "-s",
+        "--skip-test",
+        nargs="*",
+        action="extend",
+        default=None,
+        metavar="REPO",
+        help="Skip tests for listed repositories by name, folder, or ZID (space/comma-separated; bare flag uses SYNC_SKIP_TEST_REPOS).",
+    )
 
     # tag subcommand
     parser_tag = subparsers.add_parser("tag", help="Create a coordinated tag across all repositories.")
@@ -805,6 +945,15 @@ subcommand options:
     parser_sync.add_argument("--no-push", action="store_false", dest="push", help="Do not push tags to remote origin repository.")
     parser_sync.add_argument("--test", action="store_true", default=None, help="Run test suite verification before sync (default: SYNC_REQUIRE_TESTS).")
     parser_sync.add_argument("--no-test", action="store_false", dest="test", help="Skip test suite verification before sync.")
+    parser_sync.add_argument(
+        "-s",
+        "--skip-test",
+        nargs="*",
+        action="extend",
+        default=None,
+        metavar="REPO",
+        help="Skip pre-sync tests for listed repositories by name, folder, or ZID while still committing and tagging them (space/comma-separated; bare flag uses SYNC_SKIP_TEST_REPOS).",
+    )
     parser_sync.add_argument("--log-format", choices=["table", "code", "log"], default=None, help="Logging format. Overrides LOG_FORMAT.")
     
     # delete subcommand
@@ -812,7 +961,10 @@ subcommand options:
     parser_delete.add_argument("name", help="Tag name to delete.")
     parser_delete.add_argument("-p", "--push", action="store_true", default=None, help="Delete tags from remote origin repository (default: DELETE_REMOTE_TAGS).")
     parser_delete.add_argument("--no-push", action="store_false", dest="push", help="Do not delete tags from remote origin repository.")
-    
+    return parser
+
+def main():
+    parser = build_parser()
     args = parser.parse_args()
     
     # Resolve default push setting if omitted from CLI
