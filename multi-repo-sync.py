@@ -2,6 +2,8 @@
 import os
 import sys
 import time
+import shlex
+import tempfile
 import argparse
 import subprocess
 import re
@@ -86,14 +88,17 @@ def run_git(repo_path, args, timeout=GIT_TIMEOUT):
             capture_output=True,
             text=True,
             encoding="utf-8",
+            errors="replace",
             check=True,
-            timeout=timeout
+            timeout=timeout,
         )
-        return res.stdout.strip(), res.stderr.strip()
+        return (res.stdout or "").strip(), (res.stderr or "").strip()
+    except FileNotFoundError:
+        return None, "git executable not found in PATH"
     except subprocess.TimeoutExpired:
         return None, f"command timed out after {timeout}s"
     except subprocess.CalledProcessError as e:
-        return None, e.stderr.strip()
+        return None, (e.stderr or "").strip()
 
 def get_zid():
     if not os.path.exists(ZID_SCRIPT):
@@ -208,66 +213,82 @@ def cmd_status(args):
                 row_parts.append(f"{val:<{widths[col]}}")
         print(" ".join(row_parts))
 
-def cmd_tag(args):
-    zid_val = get_zid()
-    
-    # Resolve tag name template
-    tag_name_template = getattr(args, "name", None)
-    if not tag_name_template:
-        tag_name_template = DEFAULT_TAG_NAME_TEMPLATE
-    tag_name = tag_name_template.format(zid=zid_val)
-    
-    # Resolve tag message template
-    tag_msg_template = getattr(args, "message", None)
-    if not tag_msg_template:
-        tag_msg_template = DEFAULT_TAG_MSG_TEMPLATE
-    tag_msg = tag_msg_template.format(zid=zid_val, tag_name=tag_name)
-        
-    print(f"sync: Creating coordinated tag [name={tag_name}]")
-    
-    # 1. Pre-check dirty repos
+def _find_dirty_repos():
+    """Return (dirty_repo_pairs, had_error) for existing configured repositories."""
     dirty_repos = []
-    for name, path in REPOS.items():
-        if os.path.exists(path):
-            dirty, _ = run_git(path, ["status", "--porcelain"])
-            if dirty:
-                dirty_repos.append(name)
-                
-    if dirty_repos:
-        print(f"sync: Warning - The following repositories have uncommitted changes: {', '.join(dirty_repos)}")
-        print("sync: The tag will be attached to the latest commit, not the uncommitted workspace changes.")
-        if not args.force:
-            confirm = input("sync: Do you want to proceed? [y/N]: ").strip().lower()
-            if confirm != 'y':
-                print("sync: Aborted.")
-                sys.exit(1)
-                
-    # 2. Apply tags
-    success = True
+    had_error = False
     for name, path in REPOS.items():
         if not os.path.exists(path):
-            print(f"{name}: Skipped (path not found)")
             continue
-            
-        # Create annotated tag
-        out_tag, err = run_git(path, ["tag", "-a", tag_name, "-m", tag_msg])
-        if out_tag is None:
-            print(f"{name}: Error - Failed to tag ({err})")
+        dirty, err = run_git(path, ["status", "--porcelain"])
+        if dirty is None:
+            print(f"{name}: Error - Failed to inspect status ({err})")
+            had_error = True
+        elif dirty:
+            dirty_repos.append((name, path))
+    return dirty_repos, had_error
+
+def _confirm_dirty_repos_for_tag(args):
+    """Warn and optionally prompt before tagging dirty repositories."""
+    dirty_pairs, _ = _find_dirty_repos()
+    if not dirty_pairs:
+        return
+    dirty_names = [name for name, _ in dirty_pairs]
+    print(f"sync: Warning - The following repositories have uncommitted changes: {', '.join(dirty_names)}")
+    print("sync: The tag will be attached to the latest commit, not the uncommitted workspace changes.")
+    if args.force:
+        return
+    if input("sync: Do you want to proceed? [y/N]: ").strip().lower() != "y":
+        print("sync: Aborted.")
+        sys.exit(1)
+
+def _tag_single_repo(name, path, tag_name, tag_msg, push):
+    """Create and optionally push an annotated tag in a single repository; return True on success."""
+    if not os.path.exists(path):
+        print(f"{name}: Skipped (path not found)")
+        return True
+
+    out_tag, err = run_git(path, ["tag", "-a", tag_name, "-m", tag_msg])
+    if out_tag is None:
+        print(f"{name}: Error - Failed to tag ({err})")
+        return False
+
+    print(f"{name}: Tag complete")
+    if not push:
+        return True
+
+    print(f"{name}: Pushing tag [remote={GIT_REMOTE}]...")
+    out_push, err_push = run_git(path, ["push", GIT_REMOTE, tag_name])
+    if out_push is None:
+        print(f"{name}: Error - Failed to push tag ({err_push})")
+        return False
+
+    print(f"{name}: Push complete")
+    return True
+
+def _log_to_files(tag_name, args):
+    """Write sync history entries for all configured log paths."""
+    for log_path in getattr(args, "log_file", None) or []:
+        log_tag_to_file(tag_name, log_path, log_format=args.log_format)
+
+def cmd_tag(args):
+    zid_val = get_zid()
+    tag_name = (getattr(args, "name", None) or DEFAULT_TAG_NAME_TEMPLATE).format(zid=zid_val)
+    tag_msg = (getattr(args, "message", None) or DEFAULT_TAG_MSG_TEMPLATE).format(zid=zid_val, tag_name=tag_name)
+
+    print(f"sync: Creating coordinated tag [name={tag_name}]")
+    _confirm_dirty_repos_for_tag(args)
+
+    success = True
+    for name, path in REPOS.items():
+        if not _tag_single_repo(name, path, tag_name, tag_msg, args.push):
             success = False
-        else:
-            print(f"{name}: Tag complete")
-            if args.push:
-                print(f"{name}: Pushing tag [remote={GIT_REMOTE}]...")
-                out_push, err_push = run_git(path, ["push", GIT_REMOTE, tag_name])
-                if out_push is None:
-                    print(f"{name}: Error - Failed to push tag ({err_push})")
-                else:
-                    print(f"{name}: Push complete")
-            
-    # 3. Log to file if requested
-    if success and args.log_file:
-        for log_path in args.log_file:
-            log_tag_to_file(tag_name, log_path, log_format=args.log_format)
+
+    if not success:
+        print("sync: Error - Tagging or pushing failed for one or more repositories. Skipping sync log.")
+        sys.exit(1)
+
+    _log_to_files(tag_name, args)
 
 def log_tag_to_file(tag_name, log_path_str, log_format=None):
     import datetime
@@ -446,26 +467,52 @@ def log_tag_to_file(tag_name, log_path_str, log_format=None):
                 "body": new_body.strip()
             })
             
-            # Write the reconstructed document back to the file
-            with open(log_path, "w", encoding="utf-8", newline=newline_char) as f:
-                f.write("# Multi-Repo Sync History\n\n")
-                f.write("## Table of Contents\n")
-                for s in sections:
-                    heading_text = f"Release {s['tag']} ({s['date']})"
-                    anchor = heading_text.lower()
-                    anchor = re.sub(r'[^\w\s-]', '', anchor)
-                    anchor = re.sub(r'\s+', '-', anchor.strip())
-                    f.write(f"- [Release {s['tag']} ({s['date']})](#{anchor})\n")
-                f.write("\n")
-                
-                for s in sections:
-                    f.write(f"## Release {s['tag']} ({s['date']})\n\n")
-                    f.write(s["body"] + "\n\n")
-                    f.write("[Return to Top](#table-of-contents)\n\n")
+            _atomic_write_text(log_path, _render_vertical_sync_history(sections), newline_char)
                     
         print(f"sync: Appended snapshot info [file={log_path.resolve()}]")
     except Exception as e:
         print(f"sync: Error - Failed to write sync log ({e})")
+
+def _render_vertical_sync_history(sections):
+    """Render the full vertical Markdown sync history with Table of Contents."""
+    chunks = ["# Multi-Repo Sync History\n\n", "## Table of Contents\n"]
+    for s in sections:
+        heading_text = f"Release {s['tag']} ({s['date']})"
+        anchor = re.sub(r"[^\w\s-]", "", heading_text.lower())
+        anchor = re.sub(r"\s+", "-", anchor.strip())
+        chunks.append(f"- [Release {s['tag']} ({s['date']})](#{anchor})\n")
+    chunks.append("\n")
+    for s in sections:
+        chunks.append(f"## Release {s['tag']} ({s['date']})\n\n")
+        chunks.append(s["body"] + "\n\n")
+        chunks.append("[Return to Top](#table-of-contents)\n\n")
+    return "".join(chunks)
+
+def _atomic_write_text(target_path, text, newline_char):
+    """Write text atomically to target_path via a same-directory temp file and os.replace."""
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline=newline_char,
+            dir=target_path.parent,
+            prefix=f".{target_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+            tmp_file.write(text)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.replace(tmp_path, target_path)
+    except Exception:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
 
 def cmd_checkout(args):
     tag_name = args.name
@@ -525,110 +572,127 @@ def cmd_delete(args):
                 else:
                     print(f"{name}: Remote delete complete")
 
-def cmd_commit(args):
-    print("sync: Evaluating repositories for commit...")
-    
-    # 1. Identify dirty repositories
-    dirty_repos = []
-    for name, path in REPOS.items():
-        if os.path.exists(path):
-            dirty, _ = run_git(path, ["status", "--porcelain"])
-            if dirty:
-                dirty_repos.append((name, path))
-                
-    if not dirty_repos:
-        print("sync: No uncommitted changes found. Nothing to commit.")
-        return
-        
-    print(f"sync: Uncommitted changes detected in: {', '.join(name for name, _ in dirty_repos)}")
-    
-    # 2. Perform commits
-    committed_any = False
-    last_zid = None
+def _commit_single_repo(name, path, msg_template):
+    """Stage and commit all changes in one repository; return (ok, zid)."""
+    last_zid = get_zid()
+    commit_msg = (msg_template or DEFAULT_COMMIT_MSG_TEMPLATE).format(zid=last_zid, tag_name=last_zid)
+    print(f"\n{name}: Staging changes and committing...")
+
+    out_add, err_add = run_git(path, ["add", "-A"])
+    if out_add is None:
+        print(f"{name}: Error - Failed to stage changes ({err_add})")
+        return False, last_zid
+
+    out_commit, err_commit = run_git(path, ["commit", "-m", commit_msg])
+    if out_commit is None:
+        print(f"{name}: Error - Failed to commit ({err_commit})")
+        return False, last_zid
+
+    print(f"{name}: Commit complete [msg={commit_msg}]")
+    return True, last_zid
+
+def _commit_dirty_repos(dirty_repos, msg_template, initial_ok):
+    """Commit each dirty repository sequentially; return (all_ok, last_committed_zid)."""
+    all_ok = initial_ok
+    last_committed_zid = None
     for i, (name, path) in enumerate(dirty_repos):
         if i > 0:
             print("sync: Sleeping 1.1s for unique timestamp...")
             time.sleep(1.1)
-            
-        last_zid = get_zid()
-        msg_template = getattr(args, "message", None)
-        if not msg_template:
-            msg_template = DEFAULT_COMMIT_MSG_TEMPLATE
-            
-        # Resolve commit message template
-        commit_msg = msg_template.format(zid=last_zid, tag_name=last_zid)
-        
-        print(f"\n{name}: Staging changes and committing...")
-        
-        # Stage all changes (add untracked and modified)
-        out_add, err_add = run_git(path, ["add", "-A"])
-        if out_add is None:
-            print(f"{name}: Error - Failed to stage changes ({err_add})")
-            continue
-            
-        # Commit with resolved message
-        out_commit, err_commit = run_git(path, ["commit", "-m", commit_msg])
-        if out_commit is None:
-            print(f"{name}: Error - Failed to commit ({err_commit})")
+        ok, zid = _commit_single_repo(name, path, msg_template)
+        if ok:
+            last_committed_zid = zid
         else:
-            print(f"{name}: Commit complete [msg={commit_msg}]")
-            committed_any = True
-            
-    # 3. Log to file if requested
-    if committed_any and args.log_file and last_zid:
-        for log_path in args.log_file:
-            log_tag_to_file(last_zid, log_path, log_format=args.log_format)
+            all_ok = False
+    return all_ok, last_committed_zid
 
-def run_repo_tests(repo_name, repo_path, command_override=None):
+def cmd_commit(args):
+    print("sync: Evaluating repositories for commit...")
+    dirty_repos, had_status_error = _find_dirty_repos()
+    if not dirty_repos:
+        if not had_status_error:
+            print("sync: No uncommitted changes found. Nothing to commit.")
+        return not had_status_error
+
+    print(f"sync: Uncommitted changes detected in: {', '.join(name for name, _ in dirty_repos)}")
+    all_ok, last_zid = _commit_dirty_repos(dirty_repos, getattr(args, "message", None), not had_status_error)
+    if all_ok and last_zid:
+        _log_to_files(last_zid, args)
+    return all_ok
+
+TEST_CMD_VALUE_OPTIONS = frozenset({
+    "-k", "-m", "-o", "-c", "-p", "-n", "-W",
+    "--rootdir", "--confcutdir", "--basetemp", "--junitxml", "--maxfail",
+    "--ignore", "--ignore-glob", "--deselect", "--log-level", "--tb",
+})
+
+def _iter_positional_cmd_tokens(cmd_to_run):
+    """Yield non-executable positional tokens from a shell command, skipping option values."""
+    try:
+        tokens = shlex.split(cmd_to_run, posix=False)
+    except ValueError:
+        return
+    skip_next = False
+    for tok in tokens[1:]:
+        if skip_next:
+            skip_next = False
+            continue
+        if tok.startswith("-"):
+            skip_next = tok in TEST_CMD_VALUE_OPTIONS
+            continue
+        yield tok
+
+def _is_dir_target_token(unquoted, clean_tok):
+    """Return True when a positional token explicitly targets a test directory."""
+    if not clean_tok or clean_tok.lower().endswith((".exe", ".py")):
+        return False
+    return unquoted.endswith(("\\", "/")) or clean_tok.lower() in ("tests", "test")
+
+def _is_missing_test_dir(cmd_to_run, repo_path):
+    """Return True if cmd_to_run targets an explicit test directory absent in repo_path."""
+    for tok in _iter_positional_cmd_tokens(cmd_to_run):
+        unquoted = tok.strip("\"'")
+        clean_tok = unquoted.rstrip("\\/")
+        if _is_dir_target_token(unquoted, clean_tok) and not os.path.exists(os.path.join(repo_path, clean_tok)):
+            return True
+    return False
+
+def _resolve_repo_test_command(repo_name, repo_path, command_override):
+    """Return (cmd_to_run, skip_reason) for a repository."""
     if not os.path.exists(repo_path):
-        return "SKIPPED", "path not found"
-        
-    # Determine test command to execute
+        return None, "path not found"
     if command_override:
-        cmd_to_run = command_override
-    elif repo_name in REPO_TEST_COMMANDS:
-        cmd_to_run = REPO_TEST_COMMANDS[repo_name]
-        if cmd_to_run is None:
-            return "SKIPPED", "disabled in config"
-    else:
-        cmd_to_run = DEFAULT_TEST_COMMAND
-        local_pytest = os.path.join(repo_path, "venv", "Scripts", "pytest.exe")
-        if not os.path.exists(local_pytest):
-            cmd_to_run = FALLBACK_TEST_COMMAND
-        
-    if not cmd_to_run:
-        return "SKIPPED", "no command specified"
-        
-    # Check if target test directory exists if AUTO_SKIP_TESTS_IF_NO_DIR is enabled
-    if AUTO_SKIP_TESTS_IF_NO_DIR:
-        tokens = cmd_to_run.split()
-        for tok in tokens[1:]:
-            if tok.startswith("-"):
-                continue
-            clean_tok = tok.strip("\"'").rstrip("\\/")
-            if clean_tok.lower() in ("pytest", "python", "py") or clean_tok.lower().endswith((".exe", ".py")):
-                continue
-            if tok.endswith(("\\", "/")) or clean_tok.lower() in ("tests", "test") or "test" in clean_tok.lower():
-                target_path = os.path.join(repo_path, clean_tok)
-                if not os.path.exists(target_path):
-                    return "SKIPPED", "no tests dir"
-                    
+        return command_override, None
+    if repo_name in REPO_TEST_COMMANDS:
+        cmd = REPO_TEST_COMMANDS[repo_name]
+        return (None, "disabled in config") if cmd is None else (cmd, None)
+    local_pytest = os.path.join(repo_path, "venv", "Scripts", "pytest.exe")
+    return (DEFAULT_TEST_COMMAND if os.path.exists(local_pytest) else FALLBACK_TEST_COMMAND), None
+
+def _execute_test_command(repo_name, repo_path, cmd_to_run):
+    """Run cmd_to_run inside repo_path and return (status, detail)."""
     print(f"\n{'=' * 60}")
     print(f"[{repo_name}] {cmd_to_run}")
     print(f"{'=' * 60}")
     sys.stdout.flush()
-    
     try:
         res = subprocess.run(cmd_to_run, cwd=repo_path, shell=True)
-        if res.returncode == 0:
-            return "PASSED", None
-        else:
-            return "FAILED", f"exit code {res.returncode}"
+        return ("PASSED", None) if res.returncode == 0 else ("FAILED", f"exit code {res.returncode}")
     except KeyboardInterrupt:
         print(f"\n{repo_name}: Test execution interrupted by user.")
         raise
     except Exception as e:
         return "FAILED", str(e)
+
+def run_repo_tests(repo_name, repo_path, command_override=None):
+    cmd_to_run, skip_reason = _resolve_repo_test_command(repo_name, repo_path, command_override)
+    if skip_reason:
+        return "SKIPPED", skip_reason
+    if not cmd_to_run:
+        return "SKIPPED", "no command specified"
+    if AUTO_SKIP_TESTS_IF_NO_DIR and _is_missing_test_dir(cmd_to_run, repo_path):
+        return "SKIPPED", "no tests dir"
+    return _execute_test_command(repo_name, repo_path, cmd_to_run)
 
 def print_test_summary(results):
     print("\n" + "=" * 60)
@@ -729,24 +793,42 @@ def _resolve_skip_tokens(tokens, known_repos):
 
     return frozenset(resolved)
 
-def resolve_skip_test_repos(raw_skip_args, default_skip_repos, known_repos):
-    """Resolve and validate the set of repository names whose tests should be skipped."""
-    if raw_skip_args is None:
-        return frozenset(), None
+class _SkipTestAction(argparse.Action):
+    """Collect -s/--skip-test tokens while recording whether a bare flag was also passed."""
 
-    if raw_skip_args:
-        tokens = _parse_repo_tokens(raw_skip_args)
-        reason = "via --skip-test"
-        empty_msg = "Empty repository name provided to --skip-test."
-    else:
-        tokens = _parse_repo_tokens(default_skip_repos)
-        reason = "via SYNC_SKIP_TEST_REPOS"
-        empty_msg = "No repositories specified for --skip-test and SYNC_SKIP_TEST_REPOS is empty."
+    def __call__(self, parser, namespace, values, option_string=None):
+        current = getattr(namespace, self.dest, None)
+        if current is None:
+            current = []
+        if values:
+            current.extend(values)
+        else:
+            setattr(namespace, "skip_test_use_defaults", True)
+        setattr(namespace, self.dest, current)
 
+def _require_tokens(raw_items, empty_msg):
+    """Parse repository tokens and raise ValueError when none are present."""
+    tokens = _parse_repo_tokens(raw_items)
     if not tokens:
         raise ValueError(empty_msg)
+    return tokens
 
-    return _resolve_skip_tokens(tokens, known_repos), reason
+def resolve_skip_test_repos(raw_skip_args, default_skip_repos, known_repos, include_defaults=False):
+    """Resolve and validate the set of repository names whose tests should be skipped."""
+    if raw_skip_args is None and not include_defaults:
+        return frozenset(), None
+
+    explicit_empty = "Empty repository name provided to --skip-test."
+    default_empty = "No repositories specified for --skip-test and SYNC_SKIP_TEST_REPOS is empty."
+
+    if raw_skip_args and include_defaults:
+        tokens = _require_tokens(raw_skip_args, explicit_empty) + _require_tokens(default_skip_repos, default_empty)
+        return _resolve_skip_tokens(tokens, known_repos), "via --skip-test + SYNC_SKIP_TEST_REPOS"
+    if raw_skip_args:
+        tokens = _require_tokens(raw_skip_args, explicit_empty)
+        return _resolve_skip_tokens(tokens, known_repos), "via --skip-test"
+    tokens = _require_tokens(default_skip_repos, default_empty)
+    return _resolve_skip_tokens(tokens, known_repos), "via SYNC_SKIP_TEST_REPOS"
 
 def _resolve_cli_skip_test_repos(args):
     """Resolve skip-test repositories from CLI args and fail fast on invalid input."""
@@ -755,6 +837,7 @@ def _resolve_cli_skip_test_repos(args):
             getattr(args, "skip_test", None),
             SYNC_SKIP_TEST_REPOS,
             REPOS,
+            include_defaults=getattr(args, "skip_test_use_defaults", False),
         )
     except ValueError as e:
         print(f"sync: Error - {e}")
@@ -820,44 +903,40 @@ def cmd_test(args):
     if not success:
         sys.exit(1)
 
+def _run_pre_sync_tests(skip_repos, skip_reason):
+    """Execute pre-sync test verification and exit non-zero on failure."""
+    print("sync: Running pre-sync test suite verification...")
+    _print_skipped_repos_notice(REPOS, skip_repos, skip_reason, label="pre-sync tests")
+    success = execute_test_suite(
+        target_repos=REPOS,
+        stop_on_failure=True,
+        command_override=None,
+        skip_repos=skip_repos,
+        skip_reason=skip_reason,
+    )
+    if not success:
+        print("\nsync: Error - Pre-sync test verification failed. Aborting sync.")
+        sys.exit(1)
+    print("\nsync: Pre-sync test verification passed. Proceeding with sync.\n")
+
 def cmd_sync(args):
     skip_repos, skip_reason = _resolve_cli_skip_test_repos(args)
-
-    # Pre-sync test suite verification
     if getattr(args, "test", False):
-        print("sync: Running pre-sync test suite verification...")
-        _print_skipped_repos_notice(REPOS, skip_repos, skip_reason, label="pre-sync tests")
-        success = execute_test_suite(
-            target_repos=REPOS,
-            stop_on_failure=True,
-            command_override=None,
-            skip_repos=skip_repos,
-            skip_reason=skip_reason,
-        )
-        if not success:
-            print("\nsync: Error - Pre-sync test verification failed. Aborting sync.")
-            sys.exit(1)
-        print("\nsync: Pre-sync test verification passed. Proceeding with sync.\n")
-        
+        _run_pre_sync_tests(skip_repos, skip_reason)
+
     print("sync: Starting commit phase...")
-    
-    # Temporarily disable logging for commit to avoid duplicate log entries
     original_log_file = getattr(args, "log_file", None)
     args.log_file = None
-    
-    # 1. Commit
-    cmd_commit(args)
-    
-    # Give a tiny bit of breathing room before generating a new ZID for the tag
+    commit_ok = cmd_commit(args)
+    args.log_file = original_log_file
+    if not commit_ok:
+        print("sync: Error - Commit phase failed. Aborting tag phase.")
+        sys.exit(1)
+
     print("\nsync: Sleeping 1.1s for unique tag timestamp...")
     time.sleep(1.1)
-    
+
     print("\nsync: Starting tag phase...")
-    # Restore log_file for tag step
-    args.log_file = original_log_file
-    
-    # Make sure we don't accidentally reuse an explicit name for the tag if we didn't intend to
-    # If name wasn't provided, cmd_tag will generate a fresh ZID.
     cmd_tag(args)
 
 def build_parser():
@@ -873,7 +952,7 @@ subcommand options:
     -x, --stop-on-failure     Stop execution immediately on first test failure.
     --cmd CMD                 Override the test command string to execute.
   test / sync
-    -s, --skip-test [REPOS]   Skip tests for listed repositories (name, folder, or ZID; bare flag uses SYNC_SKIP_TEST_REPOS).
+    -s, --skip-test [REPOS]   Skip tests for listed repositories (name, folder, or ZID; bare flag uses SYNC_SKIP_TEST_REPOS; for sync <name>, place <name> before -s or separate with --).
   tag / commit / sync
     -m, --message MSG         Template for tag/commit message. Use {zid} to dynamically inject the generated ZID.
     -l, --log-file PATHS...   One or more paths to history log files to record sync snapshots (defaults to DEFAULT_LOG_PATHS).
@@ -908,7 +987,7 @@ subcommand options:
         "-s",
         "--skip-test",
         nargs="*",
-        action="extend",
+        action=_SkipTestAction,
         default=None,
         metavar="REPO",
         help="Skip tests for listed repositories by name, folder, or ZID (space/comma-separated; bare flag uses SYNC_SKIP_TEST_REPOS).",
@@ -949,10 +1028,10 @@ subcommand options:
         "-s",
         "--skip-test",
         nargs="*",
-        action="extend",
+        action=_SkipTestAction,
         default=None,
         metavar="REPO",
-        help="Skip pre-sync tests for listed repositories by name, folder, or ZID while still committing and tagging them (space/comma-separated; bare flag uses SYNC_SKIP_TEST_REPOS).",
+        help="Skip pre-sync tests for listed repositories by name, folder, or ZID while still committing and tagging them (space/comma-separated; bare flag uses SYNC_SKIP_TEST_REPOS; when supplying positional <name>, place <name> before -s or separate with --).",
     )
     parser_sync.add_argument("--log-format", choices=["table", "code", "log"], default=None, help="Logging format. Overrides LOG_FORMAT.")
     
@@ -997,7 +1076,8 @@ def main():
     elif args.command == "tag":
         cmd_tag(args)
     elif args.command == "commit":
-        cmd_commit(args)
+        if not cmd_commit(args):
+            sys.exit(1)
     elif args.command == "checkout":
         cmd_checkout(args)
     elif args.command == "sync":
