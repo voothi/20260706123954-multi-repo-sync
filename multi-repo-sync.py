@@ -7,6 +7,7 @@ import tempfile
 import argparse
 import subprocess
 import re
+import string
 from pathlib import Path
 
 # Coordinated Repositories Configuration
@@ -229,18 +230,22 @@ def _find_dirty_repos():
     return dirty_repos, had_error
 
 def _confirm_dirty_repos_for_tag(args):
-    """Warn and optionally prompt before tagging dirty repositories."""
-    dirty_pairs, _ = _find_dirty_repos()
+    """Warn and optionally prompt before tagging dirty repositories; return False to abort."""
+    dirty_pairs, had_error = _find_dirty_repos()
+    if had_error:
+        print("sync: Error - Aborting tag: one or more repositories failed git status check.")
+        return False
     if not dirty_pairs:
-        return
+        return True
     dirty_names = [name for name, _ in dirty_pairs]
     print(f"sync: Warning - The following repositories have uncommitted changes: {', '.join(dirty_names)}")
     print("sync: The tag will be attached to the latest commit, not the uncommitted workspace changes.")
     if args.force:
-        return
+        return True
     if input("sync: Do you want to proceed? [y/N]: ").strip().lower() != "y":
         print("sync: Aborted.")
-        sys.exit(1)
+        return False
+    return True
 
 def _tag_single_repo(name, path, tag_name, tag_msg, push):
     """Create and optionally push an annotated tag in a single repository; return True on success."""
@@ -266,18 +271,66 @@ def _tag_single_repo(name, path, tag_name, tag_msg, push):
     print(f"{name}: Push complete")
     return True
 
+_TAG_FORBIDDEN_CHARS_RE = re.compile(r"[\x00-\x20\x7f\s~^:?*\[\\{}]")
+_TAG_FORBIDDEN_PATTERNS = (
+    (re.compile(r"\.\.|//|@\{|/\.|\.lock(?:/|\Z)"), "contains forbidden git ref sequence"),
+    (re.compile(r"^[./-]|[./]\Z"), "has invalid leading or trailing character"),
+    (_TAG_FORBIDDEN_CHARS_RE, "contains whitespace, control, brace, or forbidden git ref characters"),
+)
+
+def _validate_tag_name(tag_name: str) -> str:
+    """Validate a resolved git tag name against git ref-format rules; return tag_name or raise ValueError."""
+    if not isinstance(tag_name, str) or not tag_name or tag_name == "@":
+        raise ValueError(f"Invalid tag name '{tag_name}': must be a non-empty valid git ref name.")
+    for pattern, reason in _TAG_FORBIDDEN_PATTERNS:
+        if pattern.search(tag_name):
+            raise ValueError(f"Invalid tag name '{tag_name}': {reason}.")
+    return tag_name
+
+def _format_template(template, values, label):
+    """Safely format a template allowing only keys in values; fail fast on malformed braces."""
+    try:
+        fields = list(string.Formatter().parse(template))
+    except ValueError as e:
+        raise ValueError(f"Invalid {label} template '{template}': {e}") from e
+    for _literal, field_name, format_spec, conversion in fields:
+        if field_name is None:
+            continue
+        if field_name not in values or format_spec or conversion:
+            raise ValueError(
+                f"Invalid placeholder '{{{field_name}}}' in {label} template '{template}'."
+            )
+    return template.format(**values)
+
+def _resolve_tag_inputs(args, zid_val):
+    """Format and validate tag name and tag message templates."""
+    raw_name = getattr(args, "name", None)
+    raw_msg = getattr(args, "message", None)
+    name_template = DEFAULT_TAG_NAME_TEMPLATE if raw_name is None else raw_name
+    msg_template = DEFAULT_TAG_MSG_TEMPLATE if raw_msg is None else raw_msg
+    tag_name = _validate_tag_name(_format_template(name_template, {"zid": zid_val}, "tag name"))
+    tag_msg = _format_template(msg_template, {"zid": zid_val, "tag_name": tag_name}, "tag message")
+    return tag_name, tag_msg
+
 def _log_to_files(tag_name, args):
-    """Write sync history entries for all configured log paths."""
+    """Write sync history entries for all configured log paths; return True if all succeed."""
+    all_ok = True
     for log_path in getattr(args, "log_file", None) or []:
-        log_tag_to_file(tag_name, log_path, log_format=args.log_format)
+        if not log_tag_to_file(tag_name, log_path, log_format=args.log_format):
+            all_ok = False
+    return all_ok
 
 def cmd_tag(args):
     zid_val = get_zid()
-    tag_name = (getattr(args, "name", None) or DEFAULT_TAG_NAME_TEMPLATE).format(zid=zid_val)
-    tag_msg = (getattr(args, "message", None) or DEFAULT_TAG_MSG_TEMPLATE).format(zid=zid_val, tag_name=tag_name)
+    try:
+        tag_name, tag_msg = _resolve_tag_inputs(args, zid_val)
+    except ValueError as e:
+        print(f"sync: Error - {e}")
+        sys.exit(1)
 
     print(f"sync: Creating coordinated tag [name={tag_name}]")
-    _confirm_dirty_repos_for_tag(args)
+    if not _confirm_dirty_repos_for_tag(args):
+        sys.exit(1)
 
     success = True
     for name, path in REPOS.items():
@@ -288,7 +341,8 @@ def cmd_tag(args):
         print("sync: Error - Tagging or pushing failed for one or more repositories. Skipping sync log.")
         sys.exit(1)
 
-    _log_to_files(tag_name, args)
+    if not _log_to_files(tag_name, args):
+        sys.exit(1)
 
 def log_tag_to_file(tag_name, log_path_str, log_format=None):
     import datetime
@@ -350,9 +404,9 @@ def log_tag_to_file(tag_name, log_path_str, log_format=None):
             }
             
     date_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    write_header = not log_path.exists() or log_path.stat().st_size == 0
     
     try:
+        write_header = not log_path.exists() or log_path.stat().st_size == 0
         log_path.parent.mkdir(parents=True, exist_ok=True)
         
         if resolved_format in ("log", "table"):
@@ -470,8 +524,10 @@ def log_tag_to_file(tag_name, log_path_str, log_format=None):
             _atomic_write_text(log_path, _render_vertical_sync_history(sections), newline_char)
                     
         print(f"sync: Appended snapshot info [file={log_path.resolve()}]")
+        return True
     except Exception as e:
         print(f"sync: Error - Failed to write sync log ({e})")
+        return False
 
 def _render_vertical_sync_history(sections):
     """Render the full vertical Markdown sync history with Table of Contents."""
@@ -617,7 +673,7 @@ def cmd_commit(args):
     print(f"sync: Uncommitted changes detected in: {', '.join(name for name, _ in dirty_repos)}")
     all_ok, last_zid = _commit_dirty_repos(dirty_repos, getattr(args, "message", None), not had_status_error)
     if all_ok and last_zid:
-        _log_to_files(last_zid, args)
+        all_ok = _log_to_files(last_zid, args)
     return all_ok
 
 TEST_CMD_VALUE_OPTIONS = frozenset({
@@ -1042,48 +1098,68 @@ subcommand options:
     parser_delete.add_argument("--no-push", action="store_false", dest="push", help="Do not delete tags from remote origin repository.")
     return parser
 
-def main():
-    parser = build_parser()
-    args = parser.parse_args()
-    
-    # Resolve default push setting if omitted from CLI
-    if hasattr(args, "push") and args.push is None:
-        if args.command == "delete":
-            args.push = DELETE_REMOTE_TAGS
-        else:
-            args.push = PUSH_TAGS
+def _resolve_log_file_paths(log_files, base_cwd):
+    """Resolve relative log file paths against base_cwd while preserving trailing directory slashes."""
+    resolved = []
+    for path_str in log_files:
+        if not path_str or os.path.isabs(path_str):
+            resolved.append(path_str)
+            continue
+        abs_path = os.path.abspath(os.path.join(base_cwd, path_str))
+        if path_str.endswith(("/", "\\")) and not abs_path.endswith(("/", "\\")):
+            abs_path += os.sep
+        resolved.append(abs_path)
+    return resolved
 
-    # Resolve default test setting for sync if omitted from CLI
-    if hasattr(args, "test") and args.test is None:
+def _apply_cli_defaults(args, orig_cwd):
+    """Apply header defaults and resolve relative log paths against orig_cwd."""
+    if getattr(args, "push", "MISSING") is None:
+        args.push = DELETE_REMOTE_TAGS if args.command == "delete" else PUSH_TAGS
+    if getattr(args, "test", "MISSING") is None:
         args.test = SYNC_REQUIRE_TESTS
-        
-    # Resolve default log files if omitted from CLI
     if hasattr(args, "log_file") and not args.log_file:
-        args.log_file = DEFAULT_LOG_PATHS
-        
+        args.log_file = list(DEFAULT_LOG_PATHS)
+    if getattr(args, "log_file", None):
+        args.log_file = _resolve_log_file_paths(args.log_file, orig_cwd)
+
+def _dispatch_command(args):
+    """Dispatch a parsed CLI command to its handler."""
+    if args.command == "commit":
+        if not cmd_commit(args):
+            sys.exit(1)
+        return
+    handlers = {
+        "status": cmd_status,
+        "test": cmd_test,
+        "tag": cmd_tag,
+        "checkout": cmd_checkout,
+        "sync": cmd_sync,
+        "delete": cmd_delete,
+    }
+    handler = handlers.get(args.command)
+    if handler is not None:
+        handler(args)
+
+def main(argv=None):
+    orig_cwd = os.getcwd()
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    _apply_cli_defaults(args, orig_cwd)
+
+    changed_cwd = False
     if args.cwd:
         try:
             os.chdir(args.cwd)
+            changed_cwd = True
         except Exception as e:
             print(f"sync: Error - Could not change working directory to '{args.cwd}' ({e})")
             sys.exit(1)
-            
-    
-    if args.command == "status":
-        cmd_status(args)
-    elif args.command == "test":
-        cmd_test(args)
-    elif args.command == "tag":
-        cmd_tag(args)
-    elif args.command == "commit":
-        if not cmd_commit(args):
-            sys.exit(1)
-    elif args.command == "checkout":
-        cmd_checkout(args)
-    elif args.command == "sync":
-        cmd_sync(args)
-    elif args.command == "delete":
-        cmd_delete(args)
+
+    try:
+        _dispatch_command(args)
+    finally:
+        if changed_cwd:
+            os.chdir(orig_cwd)
 
 
 if __name__ == "__main__":
